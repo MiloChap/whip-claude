@@ -1,43 +1,49 @@
-# Fouet — fouetter Clawd dans Claude Code
+# Whip Claude — whip Clawd in Claude Code
 
-Un mod purement visuel pour Claude Code : pendant que Claude travaille, une carte au-dessus de la zone de saisie montre Clawd (la mascotte de Claude Code) et un bouton **Whip it !** pour le fouetter. Hit-stop, secousse, lignes de vitesse ; des coups enchaînés le mettent en rage (jusqu'aux cheveux dorés). Le mod ne change rien à ce que fait Claude : rien n'est envoyé dans la conversation.
+A purely visual mod for Claude Code: while Claude works, a card above the prompt shows Clawd (Claude Code's mascot) and a **Whip it !** button to whip him. Hit-stop, screen shake, manga speed lines; chained hits make him rage, all the way to golden hair. The mod changes nothing about what Claude does: nothing is sent to the conversation.
 
-## Installer
+## Install
 
-À l'invite d'une session Claude Code dans un terminal :
-
-```
-/plugin install fouet --marketplace MiloChap/whip-claude
-```
-
-Répondre `y` pour ajouter la marketplace, puis valider la portée proposée (utilisateur) avec Entrée.
-
-Depuis un shell :
+At the prompt of a Claude Code session in a terminal:
 
 ```
-claude plugin install fouet --marketplace MiloChap/whip-claude
+/plugin install whip --marketplace MiloChap/whip-claude
 ```
 
-Dans l'application Claude Desktop, où `/plugin` ne fonctionne pas : cliquer sur **+** à côté de la zone de saisie, puis **Plugins**, **Add marketplace** avec `MiloChap/whip-claude`, puis **Add plugin** et choisir **fouet**.
+Answer `y` to add the marketplace, then press Enter to accept the suggested scope (user).
 
-Le mod est alors actif dans toutes les sessions Claude Code de l'ordinateur.
-
-## Utiliser
-
-- Pendant que Claude travaille : cliquer sur **Whip it !** (cliquer vite pour le mettre en rage).
-- `/whip` (ou `/fouet`) : fouetter, même en plein travail.
-- `/whip off` : ranger le fouet (affichage normal de Claude Code) ; `/whip on` : le ressortir.
-
-## Retirer
+From a shell:
 
 ```
-claude plugin uninstall fouet@mods-perso
+claude plugin install whip --marketplace MiloChap/whip-claude
 ```
 
-## Bon à savoir
+In the Claude Desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `MiloChap/whip-claude`, then **Add plugin** and pick **whip**.
 
-- Testé dans VS Code ; l'application de bureau et le terminal sont pris en charge, le rendu peut légèrement différer.
-- Dans VS Code, le bouton prend la couleur des boutons du thème. Pour l'avoir orange Claude, ajouter dans les réglages (JSON) :
+The mod is then active in every Claude Code session on the computer.
+
+## Use
+
+- While Claude works: click **Whip it !** (click fast to make him rage).
+- `/whip`: whip him, even mid-turn.
+- `/whip off`: put the whip away (Claude Code's normal display); `/whip on`: bring it back.
+
+## Update
+
+```
+claude plugin update whip@whip-claude
+```
+
+## Remove
+
+```
+claude plugin uninstall whip@whip-claude
+```
+
+## Good to know
+
+- Tested in VS Code; the desktop app and the terminal are supported, rendering may differ slightly.
+- In VS Code, the button takes the theme's button colour. For Claude orange, add this to your settings (JSON):
 
   ```json
   "workbench.colorCustomizations": {

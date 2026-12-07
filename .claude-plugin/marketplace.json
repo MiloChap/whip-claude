@@ -1,5 +1,5 @@
 {
-  "name": "mods-perso",
-  "owner": { "name": "local" },
-  "plugins": [{ "name": "fouet", "source": "./" }]
+  "name": "whip-claude",
+  "owner": { "name": "MiloChap" },
+  "plugins": [{ "name": "whip", "source": "./" }]
 }

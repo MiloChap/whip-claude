@@ -1,18 +1,18 @@
-// Valeurs séparées : chaque minuteur (coup, rage, réplique, étoile) écrit la sienne sans
-// attendre les autres. Regroupées, elles se disputaient les écritures (essai retiré).
-export type Coups = number
+// Separate values: each timer (hit, rage, quip, star) writes its own without waiting
+// for the others. Grouped into one value, they fought over writes (tried, reverted).
+export type Hits = number
 
 declare module 'claude-code' {
   interface PluginState {
-    fouet: {
-      coups: Coups
-      enCours: boolean
-      image: number
-      etoile: number
-      secondes: number
-      cligne: boolean
+    whip: {
+      hits: Hits
+      quipShown: boolean
+      frame: number
+      star: number
+      seconds: number
+      blink: boolean
       rage: number
-      masque: boolean
+      hidden: boolean
     }
   }
 }

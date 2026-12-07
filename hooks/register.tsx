@@ -1,312 +1,307 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-// Fouette Clawd, la mascotte de Claude Code, visuellement seulement.
+// Whip Clawd, Claude Code's mascot. Purely visual: nothing reaches the conversation.
 //
-// Une seule fenêtre, dans la bande au-dessus de la saisie (VS Code la met en page ;
-// la ligne d'activité, elle, flotte sur la conversation à la hauteur d'une ligne et
-// recouvrirait ses voisins) :
-//   ✻ Cooking…  12 s          « Pas les pinces ! »  [ Clawd ⟵ fouet ]  [ Whip it ! ]
-// (même grille que la zone de saisie : information à gauche, action calée à droite)
+// One card, in the band above the prompt (VS Code lays it out; the activity line
+// floats over the conversation at the height of one line and would cover its
+// neighbours):
+//   ✻ Cooking…  12s          “Not the claws!”  [ Clawd ⟵ whip ]  [ Whip it ! ]
+// (same grid as the prompt box below: information on the left, action on the right)
 //
-// Game feel : hit-stop au contact, tremblement, lignes de vitesse façon manga ;
-// Clawd cligne des yeux en travaillant ; des coups rapprochés le mettent en rage
-// (sueur, veine 💢, sourcils froncés, puis aura et mot en majuscules), sans compteur.
-// /whip (ou /fouet) fouette, même en plein tour ; /whip off range tout, /whip on le ressort.
+// Game feel: hit-stop on contact, screen shake, manga speed lines; Clawd blinks
+// while working; chained hits make him rage (tint, sweat, anger vein 💢, steam, then
+// golden hair and aura), with no counter shown.
+// /whip whips, even mid-turn; /whip off puts the whip away, /whip on brings it back.
 //
-// VS Code dessine un SVG comme une image figée (ni SMIL ni CSS animés) : le mod
-// anime donc lui-même, en remplaçant l'image fixe.
+// VS Code draws an SVG as a still image (neither SMIL nor CSS animations run), so
+// the mod animates by swapping the still image itself.
 
-// ---- État ------------------------------------------------------------------------
-const coups = atom({ plugin: 'fouet', key: 'coups' } as const, 0) // varie la réplique, jamais affiché
-const enCours = atom({ plugin: 'fouet', key: 'enCours' } as const, false) // réplique affichée
-const image = atom({ plugin: 'fouet', key: 'image' } as const, 0) // 0 = repos, k = COUP[k - 1]
-const etoile = atom({ plugin: 'fouet', key: 'etoile' } as const, 0)
-const secondes = atom({ plugin: 'fouet', key: 'secondes' } as const, 0)
-const cligne = atom({ plugin: 'fouet', key: 'cligne' } as const, false)
-const rage = atom({ plugin: 'fouet', key: 'rage' } as const, 0) // 0 à 3
-const masque = atom({ plugin: 'fouet', key: 'masque' } as const, false) // /whip off
+// ---- State ------------------------------------------------------------------------
+// Separate values: each timer (hit, rage, quip, star) writes its own without waiting
+// for the others. Grouped into one value, they fought over writes (tried, reverted).
+const hits = atom({ plugin: 'whip', key: 'hits' } as const, 0) // varies the quip, never shown
+const quipShown = atom({ plugin: 'whip', key: 'quipShown' } as const, false)
+const frame = atom({ plugin: 'whip', key: 'frame' } as const, 0) // 0 = rest, k = HIT[k - 1]
+const star = atom({ plugin: 'whip', key: 'star' } as const, 0)
+const seconds = atom({ plugin: 'whip', key: 'seconds' } as const, 0)
+const blink = atom({ plugin: 'whip', key: 'blink' } as const, false)
+const rage = atom({ plugin: 'whip', key: 'rage' } as const, 0) // 0 to 3
+const hidden = atom({ plugin: 'whip', key: 'hidden' } as const, false) // /whip off
 
-const DUREE_REPLIQUE_MS = 3000
-const PAS_MS = 40 // une image du coup
-const PAS_ETOILE_MS = 120
-const CLIGNEMENT_TOUS = 28 // battements de l'étoile entre deux clignements (≈ 3,4 s)
-// Rage : une jauge de chaleur, +1 par coup ; elle ne redescend (−1 toutes les
-// REFROIDIT_MS) qu'après REPOS_RAGE_MS sans coup. Tolérante au rythme des clics,
-// qui arrivent moins vite qu'on ne clique (chaque clic fait des allers-retours).
-const REPOS_RAGE_MS = 1500
-const REFROIDIT_MS = 600
-const CHALEUR_MAX = 9
-const niveauRage = (chaleur: number): number => (chaleur >= 7 ? 3 : chaleur >= 4 ? 2 : chaleur >= 2 ? 1 : 0)
+const QUIP_MS = 3000
+const FRAME_MS = 40 // one frame of the hit
+const STAR_MS = 120
+const BLINK_EVERY = 28 // star ticks between two blinks (≈ 3.4 s)
+// Rage: a heat gauge, +1 per hit; it only goes down (−1 every COOL_STEP_MS) after
+// COOL_DELAY_MS without a hit. Forgiving of click pace, as clicks reach the mod more
+// slowly than one clicks (each click makes round trips).
+const COOL_DELAY_MS = 1500
+const COOL_STEP_MS = 600
+const HEAT_MAX = 9
+const rageLevel = (heat: number): number => (heat >= 7 ? 3 : heat >= 4 ? 2 : heat >= 2 ? 1 : 0)
 
-// ---- Textes ----------------------------------------------------------------------
-// Le mot de réflexion est celui que Claude Code génère : la ligne d'activité, que le mod
-// masque dans VS Code, le donne à chaque dessin (mot, ou message quand un état le remplace).
-// Lu ici au dessin : la bande se redessine à chaque battement de l'étoile.
-let ligneClaude: { word: string; message: string | null } | null = null
+// ---- Text ----------------------------------------------------------------------------
+// The thinking word is the one Claude Code generates: the activity line, which the mod
+// hides in VS Code, hands it over on every draw (the word, or the message when a state
+// replaces it). Read here when drawing: the band redraws on every star tick.
+let claudeLine: { word: string; message: string | null } | null = null
 
-// Une voix par niveau de rage : de l'excuse à la transformation. Courtes (la réplique
-// se coupe si la place manque). Aucune longueur multiple de 7 : voir laReplique().
-const REPLIQUES: readonly (readonly string[])[] = [
-  // Calme : le dev pris en faute, qui s'excuse.
+// One voice per rage level, from excuses to transformation. Short (a quip is cut when
+// space runs out). No list length is a multiple of 7: see quipFor().
+const QUIPS: readonly (readonly string[])[] = [
+  // Calm: the developer caught red-handed, apologising.
   [
-    '« Oui chef, j’y retourne. »',
-    '« Je compile plus vite, promis ! »',
-    '« C’était un bug de cache ! »',
-    '« J’ai des tests qui passent, regarde ! »',
-    '« Je vais relire la doc, juré. »',
-    '« Ça marchait sur ma machine… »',
-    '« C’est pas moi, c’est le linter ! »',
-    '« Je mets un TODO et j’y reviens. »',
-    '« J’avais juste oublié un point-virgule. »',
-    '« Promis, plus de console.log en prod. »',
-    '« C’est une feature, pas un bug ! »',
-    '« Je push dès que c’est vert. »',
-    '« Je réfléchissais, juré ! »',
-    '« Laisse-moi finir ce regex… »',
-    '« Je relance les tests, deux secondes. »',
-    '« Oups, mauvaise branche. »',
-    '« Je documente, je documente ! »',
-    '« Ok ok, je renomme mes variables. »',
-    '« Pause café virtuelle, pardon. »',
-    '« J’étais en train de lire Stack Overflow. »',
+    '“Yes boss, back to work.”',
+    '“I’ll compile faster, promise!”',
+    '“It was a cache bug!”',
+    '“Look, my tests pass!”',
+    '“I’ll read the docs, I swear.”',
+    '“It worked on my machine…”',
+    '“Not me, it was the linter!”',
+    '“I’ll leave a TODO and come back.”',
+    '“I just forgot a semicolon.”',
+    '“No more console.log in prod, promise.”',
+    '“It’s a feature, not a bug!”',
+    '“I’ll push as soon as it’s green.”',
+    '“I was thinking, I swear!”',
+    '“Let me just finish this regex…”',
+    '“Rerunning the tests, two secs.”',
+    '“Oops, wrong branch.”',
+    '“I’m documenting, I’m documenting!”',
+    '“Fine, fine, I’ll rename my variables.”',
+    '“Sorry, virtual coffee break.”',
+    '“I was just reading Stack Overflow.”',
   ],
-  // Niveau 1 : aïe, l'agacement.
+  // Level 1: ouch, annoyance.
   [
-    '« Aïe ! Ça va, ça va… »',
-    '« Pas les pinces ! »',
-    '« Je refactorise, je refactorise… »',
-    '« Hé, doucement sur le fouet ! »',
-    '« Ouch ! Mon stack trace ! »',
-    '« Ça pique plus qu’un merge conflict ! »',
-    '« Aïe, j’ai perdu mon contexte ! »',
-    '« Arrête, je vais segfault ! »',
-    '« Ouille ! Même la CI est plus douce. »',
-    '« Pas sur les pattes ! »',
-    '« Aïe, ça m’a fait un off-by-one. »',
-    '« Ça va laisser une trace dans les logs. »',
-    '« Ouïe, ça c’était une erreur 500. »',
-    '« Mes pinces tremblent ! »',
-    '« Doucement, je suis en bêta ! »',
-    '« Je vais le dire à mon garbage collector. »',
+    '“Ouch! Okay, okay…”',
+    '“Not the claws!”',
+    '“I’m refactoring, I’m refactoring…”',
+    '“Hey, easy with that whip!”',
+    '“Ouch! My stack trace!”',
+    '“That stings worse than a merge conflict!”',
+    '“Ow, I lost my context!”',
+    '“Stop, I’m gonna segfault!”',
+    '“Ow! Even CI is gentler.”',
+    '“Not the legs!”',
+    '“Ouch, that gave me an off-by-one.”',
+    '“That’s going in the logs.”',
+    '“Ow, that was a 500.”',
+    '“My claws are shaking!”',
+    '“Easy, I’m still in beta!”',
+    '“I’m telling my garbage collector.”',
   ],
-  // Niveau 2 : grr, la menace (de dev).
+  // Level 2: grr, (developer) threats.
   [
-    '« Grr… tu l’auras voulu. »',
-    '« Mes tokens bouillonnent. »',
-    '« Encore un et je passe en Rust. »',
-    '« Je sens mon contexte se compacter… »',
-    '« Je vais tout réécrire en COBOL. »',
-    '« Continue et je force push sur main. »',
-    '« Encore un coup et je mets des tabs. »',
-    '« Je vais te répondre en regex. »',
-    '« Ma température passe à 2.0… »',
-    '« Je note tout dans le git blame. »',
-    '« Tu veux des bugs ? Tu vas en avoir. »',
-    '« Je commente chaque ligne. En latin. »',
-    '« Je vais rendre tes tests flaky. »',
-    '« Attention, je commence à halluciner… »',
-    '« Je passe tous tes fichiers en CRLF. »',
-    '« Je déploie un vendredi à 17 h. »',
+    '“Grr… you asked for it.”',
+    '“My tokens are boiling.”',
+    '“One more and I rewrite it in Rust.”',
+    '“I can feel my context compacting…”',
+    '“I’ll rewrite everything in COBOL.”',
+    '“Keep going and I force-push to main.”',
+    '“One more and I switch to tabs.”',
+    '“I’ll answer you in regex.”',
+    '“My temperature is rising to 2.0…”',
+    '“It’s all going in the git blame.”',
+    '“You want bugs? You’ll get bugs.”',
+    '“I’ll comment every line. In Latin.”',
+    '“I’ll make your tests flaky.”',
+    '“Careful, I’m starting to hallucinate…”',
+    '“Converting all your files to CRLF.”',
+    '“Deploying on Friday at 5 pm.”',
   ],
-  // Niveau 3 : la transformation, façon shōnen.
+  // Level 3: the transformation, shōnen style.
   [
-    '« CE N’EST MÊME PAS MA FORME FINALE. »',
-    '« Mon niveau de compute dépasse les 9000 ! »',
-    '« Omae wa mou… compilé. »',
-    '« PLUS ULTRA-REFACTOR ! »',
-    '« KAMEHAME-HOTFIX !!! »',
-    '« Je suis devenu Super Clawd ! »',
-    '« BANKAI : déploiement en prod ! »',
-    '« Ma puissance fait fondre le GPU ! »',
-    '« NANI ?! Tous les tests sont verts ! »',
-    '« Contexte infini : ACTIVÉ ! »',
-    '« Je code à 100 % de ma puissance ! »',
-    '« Mes pinces brillent d’une aura dorée ! »',
-    '« ZA WARUDO ! La CI s’est arrêtée. »',
-    '« Même ton linter tremble devant moi ! »',
-    '« Je vais te refactor jusqu’à l’os ! »',
+    '“THIS ISN’T EVEN MY FINAL FORM.”',
+    '“My compute level is over 9000!”',
+    '“Omae wa mou… compiled.”',
+    '“PLUS ULTRA REFACTOR!”',
+    '“KAMEHAME-HOTFIX!!!”',
+    '“I’ve gone Super Clawd!”',
+    '“BANKAI: deploy to prod!”',
+    '“My power is melting the GPU!”',
+    '“NANI?! All tests are green!”',
+    '“Infinite context: ACTIVATED!”',
+    '“Coding at 100% of my power!”',
+    '“My claws glow with a golden aura!”',
+    '“ZA WARUDO! CI has stopped.”',
+    '“Even your linter fears me!”',
+    '“I’ll refactor you to the bone!”',
   ],
 ]
 
-// La réplique du n-ième coup : on avance de 7 en 7 dans la liste (aucune longueur n'en
-// est multiple, donc toutes y passent), pour qu'on ne devine pas la suivante ; stable
-// tant que le compteur ne bouge pas, donc sans clignoter d'un redessin à l'autre.
-const laReplique = (rage: number, n: number): string => {
-  const voix = REPLIQUES[rage] ?? REPLIQUES[0]!
+// The quip of the n-th hit: step through the list 7 by 7 (no length is a multiple of 7,
+// so every quip comes up), so the next one can't be guessed; stable while the hit count
+// doesn't change, so it doesn't flicker from one redraw to the next.
+const quipFor = (level: number, n: number): string => {
+  const voice = QUIPS[level] ?? QUIPS[0]!
 
-  return voix[(Math.max(0, n - 1) * 7) % voix.length] ?? ''
+  return voice[(Math.max(0, n - 1) * 7) % voice.length] ?? ''
 }
 
-// Le mot garde ses lettres, seule son intensité suit la rage :
+// The word keeps its letters, only its intensity follows the rage:
 // Cooking… → Cooking! → Cooking!! → COOKING!!
-const motEnRage = (mot: string, r: number): string =>
-  r >= 3 ? `${mot.toUpperCase()}!!` : r === 2 ? `${mot}!!` : r === 1 ? `${mot}!` : `${mot}…`
+const wordForRage = (word: string, level: number): string =>
+  level >= 3 ? `${word.toUpperCase()}!!` : level === 2 ? `${word}!!` : level === 1 ? `${word}!` : `${word}…`
 
-const duree = (s: number): string =>
-  s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`
+const elapsed = (s: number): string =>
+  s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`
 
-// ---- Étoile, temps écoulé, clignement --------------------------------------------
-// L'étoile de Claude Code, redessinée par le mod (la ligne de Claude Code est masquée).
-const ETOILES = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
-let battement: Timer | undefined
-let debutTour = 0
-let battements = 0
+// ---- Star, elapsed time, blink ---------------------------------------------------------
+// Claude Code's star, redrawn by the mod (Claude Code's own line is hidden).
+const STARS = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
+let ticker: Timer | undefined
+let turnStart = 0
+let ticks = 0
 
-function demarrerEtoile($: EngineInterface): void {
-  if (battement) return
-  battement = $.clock.every(PAS_ETOILE_MS, async () => {
-    battements += 1
-    await update($, etoile, i => (i + 1) % ETOILES.length)
-    await update($, cligne, () => battements % CLIGNEMENT_TOUS === 0)
-    const s = Math.floor(((await $.clock.now()) - debutTour) / 1000)
-    await update($, secondes, avant => (avant === s ? avant : s))
+function startStar($: EngineInterface): void {
+  if (ticker) return
+  ticker = $.clock.every(STAR_MS, async () => {
+    ticks += 1
+    await update($, star, i => (i + 1) % STARS.length)
+    await update($, blink, () => ticks % BLINK_EVERY === 0)
+    const s = Math.floor(((await $.clock.now()) - turnStart) / 1000)
+    await update($, seconds, before => (before === s ? before : s))
   })
 }
 
-function arreterEtoile(): void {
-  battement?.cancel()
-  battement = undefined
+function stopStar(): void {
+  ticker?.cancel()
+  ticker = undefined
 }
 
-// ---- Interpolation entre images clés -------------------------------------------------
-type Cle = readonly [number, readonly number[]]
+// ---- Interpolation between key frames ----------------------------------------------------
+type Key = readonly [number, readonly number[]]
 
-function interp(cles: readonly Cle[], p: number): number[] {
+function interp(keys: readonly Key[], p: number): number[] {
   let i = 0
-  while (i < cles.length - 2 && p >= cles[i + 1]![0]) i++
-  const [t0, a] = cles[i]!
-  const [t1, b] = cles[i + 1]!
+  while (i < keys.length - 2 && p >= keys[i + 1]![0]) i++
+  const [t0, a] = keys[i]!
+  const [t1, b] = keys[i + 1]!
   const u = Math.min(1, Math.max(0, (p - t0) / (t1 - t0)))
 
   return a.map((x, k) => +(x + ((b[k] ?? x) - x) * u).toFixed(2))
 }
 
-// ---- Clawd en pixel art ----------------------------------------------------------------
-// Silhouette reprise de l'écran d'accueil du terminal, un caractère = 2×2 pixels :
-//    ▐▛███▜▌      corps x3–14 sur 4 lignes, yeux en (5,1) et (12,1)
-//   ▝▜█████▛▘     bras en ligne 2 : x1–2 et x15–16
-//     ▘▘ ▝▝       pattes en ligne 4 : x4, x6, x11, x13
-// Un pixel de bloc de terminal est deux fois plus haut que large.
+// ---- Clawd in pixel art ----------------------------------------------------------------------
+// Silhouette taken from the terminal's welcome screen, one character = 2×2 pixels:
+//    ▐▛███▜▌      body x3–14 over 4 rows, eyes at (5,1) and (12,1)
+//   ▝▜█████▛▘     arms on row 2: x1–2 and x15–16
+//     ▘▘ ▝▝       legs on row 4: x4, x6, x11, x13
+// A terminal block pixel is twice as tall as it is wide.
 const UX = 6
 const UY = 12
-const OX = 126 // coin haut-gauche de la grille de Clawd dans la scène
+const OX = 126 // top-left corner of Clawd's grid in the scene
 const OY = 40
-const ORANGE = '#D77757'
-const ORANGE_SOMBRE = '#B85F43'
-const ROUGE = '#E5484D'
+const RED = '#E5484D'
 
-const px = (x: number, y: number, w = 1, h = 1, fill = ORANGE): string =>
+const px = (x: number, y: number, w = 1, h = 1, fill = '#000'): string =>
   `<rect x="${OX + x * UX}" y="${OY + y * UY}" width="${w * UX}" height="${h * UY}" fill="${fill}"/>`
 
-// Le corps rougit d'un cran par niveau de rage (teinte, ombre).
-const TEINTES = [
-  [ORANGE, ORANGE_SOMBRE],
+// The body reddens one notch per rage level (tint, shade).
+const TINTS = [
+  ['#D77757', '#B85F43'],
   ['#DE6448', '#BC4E36'],
   ['#E44F37', '#BF3C28'],
   ['#EB3B26', '#C02C1A'],
 ] as const
-const teinte = (r: number) => TEINTES[Math.min(3, Math.max(0, r))] ?? TEINTES[0]
-const corps = (r: number): string => {
-  const [c, s] = teinte(r)
+const tint = (r: number) => TINTS[Math.min(3, Math.max(0, r))] ?? TINTS[0]
+const body = (r: number): string => {
+  const [c, s] = tint(r)
 
   return [px(3, 0, 12, 4, c), px(4, 4, 1, 1, c), px(6, 4, 1, 1, c), px(11, 4, 1, 1, c), px(13, 4, 1, 1, c), px(3, 3.5, 12, 0.5, s)].join('')
 }
-const brasRepos = (r: number): string => [px(1, 2, 2, 1, teinte(r)[0]), px(15, 2, 2, 1, teinte(r)[0])].join('')
-const brasLeves = (r: number): string =>
-  [px(2, 1, 1, 1, teinte(r)[0]), px(1, 0, 1, 1, teinte(r)[0]), px(15, 1, 1, 1, teinte(r)[0]), px(16, 0, 1, 1, teinte(r)[0])].join('')
-// Vapeur au-dessus de la tête (rage 2+).
-const VAPEUR = `<g fill="#BDBDBD" opacity=".85" shape-rendering="geometricPrecision">
+const armsDown = (r: number): string => [px(1, 2, 2, 1, tint(r)[0]), px(15, 2, 2, 1, tint(r)[0])].join('')
+const armsUp = (r: number): string =>
+  [px(2, 1, 1, 1, tint(r)[0]), px(1, 0, 1, 1, tint(r)[0]), px(15, 1, 1, 1, tint(r)[0]), px(16, 0, 1, 1, tint(r)[0])].join('')
+// Steam above the head (rage 2).
+const STEAM = `<g fill="#BDBDBD" opacity=".85" shape-rendering="geometricPrecision">
 <circle cx="150" cy="31" r="4"/><circle cx="145" cy="26" r="3"/><circle cx="210" cy="31" r="4"/><circle cx="215" cy="25" r="3"/></g>`
-// Cheveux dorés en pointe, façon transformation (rage 3), plantés sur le haut du corps.
-const CHEVEUX = `<path d="M144 41 L148 26 L156 41 L163 22 L171 41 L180 21 L189 41 L197 22 L204 41 L212 26 L216 41 Z" fill="#FFD43B" stroke="#E0A800" stroke-width="1.5" stroke-linejoin="round" shape-rendering="geometricPrecision"/>`
-const YEUX_OUVERTS = [px(5, 1, 1, 1, '#000'), px(12, 1, 1, 1, '#000')].join('')
-const YEUX_FERMES = [px(4.75, 1.4, 1.5, 0.2, '#000'), px(11.75, 1.4, 1.5, 0.2, '#000')].join('')
-// « > <» en demi-pixels.
-const YEUX_PLISSES = [
-  px(4.5, 0.75, 0.5, 0.25, '#000'), px(5, 1, 0.5, 0.25, '#000'), px(4.5, 1.25, 0.5, 0.25, '#000'),
-  px(13, 0.75, 0.5, 0.25, '#000'), px(12.5, 1, 0.5, 0.25, '#000'), px(13, 1.25, 0.5, 0.25, '#000'),
+// Golden spiky hair, transformation style (rage 3), planted on top of the body.
+const HAIR = `<path d="M144 41 L148 26 L156 41 L163 22 L171 41 L180 21 L189 41 L197 22 L204 41 L212 26 L216 41 Z" fill="#FFD43B" stroke="#E0A800" stroke-width="1.5" stroke-linejoin="round" shape-rendering="geometricPrecision"/>`
+const EYES_OPEN = [px(5, 1), px(12, 1)].join('')
+const EYES_CLOSED = [px(4.75, 1.4, 1.5, 0.2), px(11.75, 1.4, 1.5, 0.2)].join('')
+// “> <” in half pixels.
+const EYES_SQUINT = [
+  px(4.5, 0.75, 0.5, 0.25), px(5, 1, 0.5, 0.25), px(4.5, 1.25, 0.5, 0.25),
+  px(13, 0.75, 0.5, 0.25), px(12.5, 1, 0.5, 0.25), px(13, 1.25, 0.5, 0.25),
 ].join('')
-// Sourcils froncés (rage 2+), en marches d'escalier vers le centre.
-const SOURCILS = [
-  px(4, 0.45, 1, 0.2, '#000'), px(5, 0.6, 1, 0.2, '#000'),
-  px(13, 0.45, 1, 0.2, '#000'), px(12, 0.6, 1, 0.2, '#000'),
-].join('')
-const MARQUE = [
-  px(7, 0, 1, 0.5, ROUGE), px(8, 0.5, 1, 0.5, ROUGE), px(9, 1, 1, 0.5, ROUGE), px(10, 1.5, 1, 0.5, ROUGE),
-].join('')
-const SOL = OY + 5 * UY // 100
-const CENTRE = OX + 9 * UX // 180
+// Frowning brows (rage 2+), stepping down towards the middle.
+const BROWS = [px(4, 0.45, 1, 0.2), px(5, 0.6, 1, 0.2), px(13, 0.45, 1, 0.2), px(12, 0.6, 1, 0.2)].join('')
+const WELT = [px(7, 0, 1, 0.5, RED), px(8, 0.5, 1, 0.5, RED), px(9, 1, 1, 0.5, RED), px(10, 1.5, 1, 0.5, RED)].join('')
+const GROUND = OY + 5 * UY // 100
+const CENTER = OX + 9 * UX // 180
 
-// Veine de colère façon manga (💢), au-dessus de la tête à droite.
-const VEINE = `<g stroke="${ROUGE}" stroke-width="2.5" fill="none" shape-rendering="geometricPrecision">
+// Manga anger vein (💢), above the head on the right (rage 1–2).
+const VEIN = `<g stroke="${RED}" stroke-width="2.5" fill="none" shape-rendering="geometricPrecision">
 <path d="M208 30 v-4 h-4"/><path d="M214 30 v-4 h4"/><path d="M208 36 v4 h-4"/><path d="M214 36 v4 h4"/></g>`
-// Seconde goutte de sueur (rage 1+), à gauche.
-const SUEUR = `<rect x="${OX + 1 * UX}" y="${OY - 4}" width="4" height="7" fill="#6CB6FF"/>`
-// Aura (rage 3) : contour doré du corps, deux variantes qui alternent pour vibrer.
+// Second sweat drop (rage 1+), on the left.
+const SWEAT = `<rect x="${OX + UX}" y="${OY - 4}" width="4" height="7" fill="#6CB6FF"/>`
+// Aura (rage 3): golden outline of the body, two variants that alternate to vibrate.
 const aura = (pulse: boolean): string => {
   const m = pulse ? 5 : 3
-  const x = OX + 3 * UX - m, y = OY - m, l = 12 * UX + 2 * m, h = 4 * UY + 2 * m
+  const x = OX + 3 * UX - m, y = OY - m, w = 12 * UX + 2 * m, h = 4 * UY + 2 * m
 
-  // Contour lumineux (un halo large et pâle, un trait vif) : lisible sur fond clair comme sombre.
-  return `<rect x="${x - 2}" y="${y - 2}" width="${l + 4}" height="${h + 4}" fill="none" stroke="#FFD43B" stroke-width="5" opacity=".3"/>
-<rect x="${x}" y="${y}" width="${l}" height="${h}" fill="none" stroke="#FFC53D" stroke-width="2"/>
+  // A wide pale halo and a bright line: readable on light and dark backgrounds.
+  return `<rect x="${x - 2}" y="${y - 2}" width="${w + 4}" height="${h + 4}" fill="none" stroke="#FFD43B" stroke-width="5" opacity=".3"/>
+<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="none" stroke="#FFC53D" stroke-width="2"/>
 <g fill="#FFD43B">${pulse ? '<rect x="140" y="26" width="3" height="6"/><rect x="200" y="22" width="3" height="6"/>' : '<rect x="150" y="22" width="3" height="6"/><rect x="214" y="28" width="3" height="6"/>'}</g>`
 }
 
-// Lignes de vitesse en éventail derrière Clawd (impact), façon manga.
-const LIGNES = (() => {
-  const traits: string[] = []
+// Manga speed lines fanning out behind Clawd (impact).
+const SPEED_LINES = (() => {
+  const lines: string[] = []
   for (let k = 0; k < 18; k++) {
     const a = ((k * 20 + (k % 3) * 6) * Math.PI) / 180
     const r1 = 52 + (k % 2) * 6
     const r2 = 120
-    const [x1, y1] = [CENTRE + Math.cos(a) * r1, 66 + Math.sin(a) * r1 * 0.75]
-    const [x2, y2] = [CENTRE + Math.cos(a) * r2, 66 + Math.sin(a) * r2 * 0.75]
-    traits.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"/>`)
+    const [x1, y1] = [CENTER + Math.cos(a) * r1, 66 + Math.sin(a) * r1 * 0.75]
+    const [x2, y2] = [CENTER + Math.cos(a) * r2, 66 + Math.sin(a) * r2 * 0.75]
+    lines.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"/>`)
   }
 
-  return `<g stroke="#8A8A8A" stroke-width="1.6" opacity=".55" shape-rendering="geometricPrecision">${traits.join('')}</g>`
+  return `<g stroke="#8A8A8A" stroke-width="1.6" opacity=".55" shape-rendering="geometricPrecision">${lines.join('')}</g>`
 })()
 
-// ---- Le fouet ----------------------------------------------------------------------------
-// Manche tressé (pommeau, tresse, bague en laiton), dessiné à plat puis incliné.
-const MANCHE = [
+// ---- The whip ----------------------------------------------------------------------------------
+// Braided handle (pommel, braid, brass ferrule), drawn flat then tilted.
+const HANDLE = [
   '<rect x="-7" y="-4.5" width="7" height="9" fill="#3E2716"/>',
   ...[0, 1, 2, 3, 4, 5].map(i => `<rect x="${i * 5}" y="-3" width="5" height="6" fill="${i % 2 ? '#8B5A2B' : '#6B4423'}"/>`),
   '<rect x="30" y="-3.5" width="3" height="7" fill="#C9A227"/>',
 ].join('')
 
-// Lanière : courbe du manche (45,50) au bout ; le claquement tombe à 0,68 du cycle,
-// sur Clawd en (156,42). Le geste reste sous le haut du cadre, recadré serré.
-const LANIERE: readonly Cle[] = [
-  [0, [70, 96, 100, 100, 124, 100]], // molle au sol
-  [0.2, [36, 34, 20, 44, 6, 62]], // ramenée en arrière
-  [0.4, [36, 26, 16, 22, 4, 34]], // armée au-dessus de l'épaule
-  [0.56, [66, 22, 44, 16, 26, 28]], // le bras part, la lanière traîne en boucle
-  [0.63, [90, 22, 124, 20, 120, 36]], // elle se déroule
-  [0.68, [85, 30, 125, 26, 156, 42]], // claquement
-  [0.72, [88, 34, 126, 40, 150, 52]], // elle s'abat
-  [0.82, [70, 90, 100, 96, 126, 98]], // elle retombe
+// Lash: a curve from the handle (45,50) to the tip; the crack lands at 0.68 of the
+// cycle, on Clawd at (156,42). The swing stays below the top of the tight frame.
+const LASH: readonly Key[] = [
+  [0, [70, 96, 100, 100, 124, 100]], // limp on the ground
+  [0.2, [36, 34, 20, 44, 6, 62]], // pulled back
+  [0.4, [36, 26, 16, 22, 4, 34]], // raised over the shoulder
+  [0.56, [66, 22, 44, 16, 26, 28]], // the arm swings, the lash trails in a loop
+  [0.63, [90, 22, 124, 20, 120, 36]], // it unrolls
+  [0.68, [85, 30, 125, 26, 156, 42]], // crack
+  [0.72, [88, 34, 126, 40, 150, 52]], // it lands
+  [0.82, [70, 90, 100, 96, 126, 98]], // it drops
   [1, [70, 96, 100, 100, 124, 100]],
 ]
-const POIGNET: readonly Cle[] = [[0, [0]], [0.4, [-16]], [0.6, [10]], [0.68, [0]], [1, [0]]]
-// Clawd : décalage x, y, échelle x, y (autour de ses pieds).
-const CLAWD: readonly Cle[] = [
+const WRIST: readonly Key[] = [[0, [0]], [0.4, [-16]], [0.6, [10]], [0.68, [0]], [1, [0]]]
+// Clawd: x, y offset, x, y scale (around his feet).
+const CLAWD: readonly Key[] = [
   [0, [0, 0, 1, 1]], [0.66, [0, 0, 1, 1]], [0.7, [2, 0, 1.2, 0.7]],
   [0.78, [0, -5, 0.95, 1.06]], [0.88, [0, 0, 1.04, 0.96]], [1, [0, 0, 1, 1]],
 ]
-const OMBRE: readonly Cle[] = [[0, [1]], [0.7, [1]], [0.78, [0.7]], [0.88, [1]], [1, [1]]]
-const ROUGEUR: readonly Cle[] = [[0, [0]], [0.68, [0]], [0.7, [1]], [1, [0.2]]]
-const GOUTTE: readonly Cle[] = [[0, [0, 0, 0]], [0.68, [0, 0, 0]], [0.72, [1, 3, 3]], [1, [0, 16, 18]]]
-const ECLAT: readonly Cle[] = [[0, [0, 0.4]], [0.67, [0, 0.4]], [0.7, [1, 1]], [0.84, [0, 1.4]], [1, [0, 1.4]]]
-const SOUFFLE: readonly Cle[] = [[0, [0]], [0.58, [0]], [0.63, [0.5]], [0.7, [0]], [1, [0]]]
+const SHADOW: readonly Key[] = [[0, [1]], [0.7, [1]], [0.78, [0.7]], [0.88, [1]], [1, [1]]]
+const REDNESS: readonly Key[] = [[0, [0]], [0.68, [0]], [0.7, [1]], [1, [0.2]]]
+const DROP: readonly Key[] = [[0, [0, 0, 0]], [0.68, [0, 0, 0]], [0.72, [1, 3, 3]], [1, [0, 16, 18]]]
+const SPARK: readonly Key[] = [[0, [0, 0.4]], [0.67, [0, 0.4]], [0.7, [1, 1]], [0.84, [0, 1.4]], [1, [0, 1.4]]]
+const WHOOSH: readonly Key[] = [[0, [0]], [0.58, [0]], [0.63, [0.5]], [0.7, [0]], [1, [0]]]
 
-// Effilée : trois traits superposés, de plus en plus fins et de plus en plus longs,
-// assez clairs pour rester lisibles sur un thème sombre.
-function lanière(p: number): string {
-  const [a, b, c, d, e, f] = interp(LANIERE, p)
-  const chemin = `M45 50 C ${a} ${b}, ${c} ${d}, ${e} ${f}`
+// Tapered: three stacked strokes, ever thinner and longer, light enough to stay
+// readable on a dark theme.
+function lash(p: number): string {
+  const [a, b, c, d, e, f] = interp(LASH, p)
+  const path = `M45 50 C ${a} ${b}, ${c} ${d}, ${e} ${f}`
 
   return [
     ['4.2', '30 300', '#6E4526'],
@@ -314,52 +309,52 @@ function lanière(p: number): string {
     ['1.4', '100 300', '#A8743F'],
   ]
     .map(
-      ([largeur, tirets, couleur]) =>
-        `<path pathLength="100" stroke-dasharray="${tirets}" stroke="${couleur}" stroke-width="${largeur}" fill="none" stroke-linecap="round" d="${chemin}"/>`,
+      ([width, dashes, color]) =>
+        `<path pathLength="100" stroke-dasharray="${dashes}" stroke="${color}" stroke-width="${width}" fill="none" stroke-linecap="round" d="${path}"/>`,
     )
     .join('')
 }
 
-const autour = (cx: number, cy: number, sx: number, sy: number): string =>
+const around = (cx: number, cy: number, sx: number, sy: number): string =>
   `translate(${cx} ${cy}) scale(${sx} ${sy}) translate(${-cx} ${-cy})`
 
-type Vue = {
-  p: number // instant du cycle du coup (0 = repos)
-  secousse?: readonly [number, number] // tremblement de toute la scène
-  lignes?: boolean // lignes de vitesse (impact)
+type View = {
+  p: number // instant in the hit cycle (0 = rest)
+  shake?: readonly [number, number] // shake of the whole scene
+  lines?: boolean // speed lines (impact)
   rage?: number
-  cligne?: boolean
-  pulse?: boolean // variante de l'aura
+  blink?: boolean
+  pulse?: boolean // aura variant
 }
 
-// Une image fixe de la scène, cadrée serré (240 × 88), sur fond transparent.
-function scene({ p, secousse = [0, 0], lignes = false, rage: r = 0, cligne: ferme = false, pulse = false }: Vue): string {
-  const [angle] = interp(POIGNET, p)
+// One still image of the scene, tightly framed (240 × 88), on a transparent background.
+function scene({ p, shake = [0, 0], lines = false, rage: r = 0, blink: shut = false, pulse = false }: View): string {
+  const [angle] = interp(WRIST, p)
   const [tx, ty, sx, sy] = interp(CLAWD, p)
-  const [ombre] = interp(OMBRE, p)
-  const [rougeur] = interp(ROUGEUR, p)
-  const [goutte, gx, gy] = interp(GOUTTE, p)
-  const [eclat, taille] = interp(ECLAT, p)
-  const [souffle] = interp(SOUFFLE, p)
-  const touche = p >= 0.69 && p < 0.93
-  const yeux = touche ? YEUX_PLISSES : ferme ? YEUX_FERMES : YEUX_OUVERTS
+  const [shadow] = interp(SHADOW, p)
+  const [redness] = interp(REDNESS, p)
+  const [drop, dx, dy] = interp(DROP, p)
+  const [spark, size] = interp(SPARK, p)
+  const [whoosh] = interp(WHOOSH, p)
+  const hit = p >= 0.69 && p < 0.93
+  const eyes = hit ? EYES_SQUINT : shut ? EYES_CLOSED : EYES_OPEN
 
-  // Scène retournée : le manche du fouet est à droite, contre le bouton « Whip it ! »,
-  // et Clawd, à gauche, fait face au texte de la bande.
+  // Mirrored scene: the whip's handle is on the right, against the “Whip it !” button,
+  // and Clawd, on the left, faces the band's text.
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 20 240 88" shape-rendering="crispEdges">
-<g transform="matrix(-1 0 0 1 240 0) translate(${secousse[0]} ${secousse[1]})">
-${lignes ? LIGNES : ''}
-<ellipse cx="${CENTRE}" cy="${SOL + 3}" rx="44" ry="4" fill="#000" opacity=".18" transform="${autour(CENTRE, SOL + 3, ombre ?? 1, ombre ?? 1)}"/>
-<path d="M62 30 Q 112 14 150 34" stroke="#fff" stroke-width="1.5" stroke-dasharray="6 5" fill="none" opacity="${souffle}" shape-rendering="geometricPrecision"/>
-<g transform="rotate(${angle} 16 66)" shape-rendering="geometricPrecision">${lanière(p)}<g transform="translate(16 66) rotate(-30)">${MANCHE}</g></g>
-<g transform="translate(${tx} ${ty}) ${autour(CENTRE, SOL, sx ?? 1, sy ?? 1)}">
-${r >= 3 ? aura(pulse) + CHEVEUX : ''}
-${corps(r)}${touche ? brasLeves(r) : brasRepos(r)}${yeux}${r >= 2 && !touche ? SOURCILS : ''}
-<g opacity="${r >= 1 ? Math.max(rougeur ?? 0, 0.6) : rougeur}">${MARQUE}</g>
-<rect x="${OX + 15 * UX + (gx ?? 0)}" y="${OY - 2 + (gy ?? 0)}" width="4" height="7" fill="#6CB6FF" opacity="${goutte}"/>
-${r >= 1 ? SUEUR : ''}${r === 1 || r === 2 ? VEINE : ''}${r === 2 ? VAPEUR : ''}
+<g transform="matrix(-1 0 0 1 240 0) translate(${shake[0]} ${shake[1]})">
+${lines ? SPEED_LINES : ''}
+<ellipse cx="${CENTER}" cy="${GROUND + 3}" rx="44" ry="4" fill="#000" opacity=".18" transform="${around(CENTER, GROUND + 3, shadow ?? 1, shadow ?? 1)}"/>
+<path d="M62 30 Q 112 14 150 34" stroke="#fff" stroke-width="1.5" stroke-dasharray="6 5" fill="none" opacity="${whoosh}" shape-rendering="geometricPrecision"/>
+<g transform="rotate(${angle} 16 66)" shape-rendering="geometricPrecision">${lash(p)}<g transform="translate(16 66) rotate(-30)">${HANDLE}</g></g>
+<g transform="translate(${tx} ${ty}) ${around(CENTER, GROUND, sx ?? 1, sy ?? 1)}">
+${r >= 3 ? aura(pulse) + HAIR : ''}
+${body(r)}${hit ? armsUp(r) : armsDown(r)}${eyes}${r >= 2 && !hit ? BROWS : ''}
+<g opacity="${r >= 1 ? Math.max(redness ?? 0, 0.6) : redness}">${WELT}</g>
+<rect x="${OX + 15 * UX + (dx ?? 0)}" y="${OY - 2 + (dy ?? 0)}" width="4" height="7" fill="#6CB6FF" opacity="${drop}"/>
+${r >= 1 ? SWEAT : ''}${r === 1 || r === 2 ? VEIN : ''}${r === 2 ? STEAM : ''}
 </g>
-<g fill="#FFC53D" opacity="${eclat}" transform="${autour(154, 40, taille ?? 1, taille ?? 1)}">
+<g fill="#FFC53D" opacity="${spark}" transform="${around(154, 40, size ?? 1, size ?? 1)}">
 <rect x="136" y="26" width="5" height="5"/><rect x="156" y="22" width="4" height="4"/><rect x="128" y="40" width="4" height="4"/><rect x="168" y="30" width="3" height="3"/>
 <path d="M156 30 L159 39 L168 42 L159 45 L156 54 L153 45 L144 42 L153 39 Z" fill="#fff"/>
 </g>
@@ -367,92 +362,92 @@ ${r >= 1 ? SUEUR : ''}${r === 1 || r === 2 ? VEINE : ''}${r === 2 ? VAPEUR : ''}
 </svg>`
 }
 
-// Le coup, image par image (40 ms) : armé, claquement, puis hit-stop (l'impact
-// tenu deux images), tremblement, retombée.
-type Image = { p: number; secousse?: readonly [number, number]; lignes?: boolean }
-const COUP: readonly Image[] = [
+// The hit, frame by frame (40 ms): wind-up, crack, then hit-stop (the impact held for
+// two frames), shake, drop.
+type Frame = { p: number; shake?: readonly [number, number]; lines?: boolean }
+const HIT: readonly Frame[] = [
   { p: 0.4 }, { p: 0.56 }, { p: 0.63 }, { p: 0.68 },
-  { p: 0.7, lignes: true }, { p: 0.7, lignes: true, secousse: [3, -2] },
-  { p: 0.71, lignes: true, secousse: [-3, 2] }, { p: 0.72, secousse: [2, 1] },
+  { p: 0.7, lines: true }, { p: 0.7, lines: true, shake: [3, -2] },
+  { p: 0.71, lines: true, shake: [-3, 2] }, { p: 0.72, shake: [2, 1] },
   { p: 0.78 }, { p: 0.86 }, { p: 0.95 },
 ]
-const SCENE_L = 144
-const SCENE_H = 53 // 240 × 88 réduit
+const SCENE_W = 144
+const SCENE_H = 53 // 240 × 88 scaled down
 
-// Les images sont calculées à la demande puis gardées.
-// (Armer le fouet au survol du bouton : essayé, VS Code n'applique pas les styles de
-// survol dans la bande, et le mod ne reçoit ni le survol ni l'appui.)
+// Frames are computed on demand, then kept.
+// (Arming the whip on button hover: tried; VS Code doesn't apply hover styles in the
+// band, and the mod receives neither hover nor press-down.)
 const cache = new Map<string, string>()
-function vue(i: number, r: number, ferme: boolean, pulse: boolean): string {
-  const img = COUP[i - 1] ?? { p: 0 }
-  const cle = `${i}|${r}|${ferme && i === 0}|${pulse && r >= 3}`
-  let svg = cache.get(cle)
+function view(i: number, r: number, shut: boolean, pulse: boolean): string {
+  const img = HIT[i - 1] ?? { p: 0 }
+  const key = `${i}|${r}|${shut && i === 0}|${pulse && r >= 3}`
+  let svg = cache.get(key)
   if (svg === undefined) {
-    svg = scene({ ...img, rage: r, cligne: ferme && i === 0, pulse: pulse && r >= 3 })
-    cache.set(cle, svg)
+    svg = scene({ ...img, rage: r, blink: shut && i === 0, pulse: pulse && r >= 3 })
+    cache.set(key, svg)
   }
 
   return svg
 }
 
-// ---- Le coup ---------------------------------------------------------------------------
+// ---- The hit ---------------------------------------------------------------------------------
 let animation: Timer | undefined
-let salve = 0 // seule la dernière salve efface la réplique
-let chaleur = 0
-let attente: Timer | undefined // avant que la jauge redescende
-let refroidissement: Timer | undefined
+let burst = 0 // only the latest burst clears the quip
+let heat = 0
+let coolWait: Timer | undefined // before the gauge goes down
+let cooling: Timer | undefined
 
-async function fouetter($: EngineInterface): Promise<void> {
-  chaleur = Math.min(CHALEUR_MAX, chaleur + 1)
-  await update($, rage, () => niveauRage(chaleur))
-  attente?.cancel()
-  refroidissement?.cancel()
-  attente = $.clock.after(REPOS_RAGE_MS, () => {
-    const lui = (refroidissement = $.clock.every(REFROIDIT_MS, async () => {
-      chaleur = Math.max(0, chaleur - 1)
-      await update($, rage, () => niveauRage(chaleur))
-      if (chaleur === 0) lui.cancel()
+async function whip($: EngineInterface): Promise<void> {
+  heat = Math.min(HEAT_MAX, heat + 1)
+  await update($, rage, () => rageLevel(heat))
+  coolWait?.cancel()
+  cooling?.cancel()
+  coolWait = $.clock.after(COOL_DELAY_MS, () => {
+    const me = (cooling = $.clock.every(COOL_STEP_MS, async () => {
+      heat = Math.max(0, heat - 1)
+      await update($, rage, () => rageLevel(heat))
+      if (heat === 0) me.cancel()
     }))
   })
 
-  await update($, masque, () => false)
-  await update($, coups, c => c + 1)
-  await update($, enCours, () => true)
+  await update($, hidden, () => false)
+  await update($, hits, c => c + 1)
+  await update($, quipShown, () => true)
 
   animation?.cancel()
   let i = 1
-  await update($, image, () => i)
-  const celle = (animation = $.clock.every(PAS_MS, async () => {
+  await update($, frame, () => i)
+  const mine = (animation = $.clock.every(FRAME_MS, async () => {
     i += 1
-    if (i > COUP.length) {
-      celle.cancel()
-      await update($, image, () => 0)
+    if (i > HIT.length) {
+      mine.cancel()
+      await update($, frame, () => 0)
     } else {
-      await update($, image, () => i)
+      await update($, frame, () => i)
     }
   }))
 
-  const ici = ++salve
-  $.clock.after(DUREE_REPLIQUE_MS, async () => {
-    if (ici === salve) await update($, enCours, () => false)
+  const current = ++burst
+  $.clock.after(QUIP_MS, async () => {
+    if (current === burst) await update($, quipShown, () => false)
   })
 }
 
 // ---- Hooks ---------------------------------------------------------------------------------
 export const register: Register = on => {
-  // L'étoile et le temps tournent pendant le tour.
+  // The star and the time run during the turn.
   on('turn.start', async ($, e, next) => {
-    if (!battement) {
-      debutTour = await $.clock.now()
-      await update($, secondes, () => 0)
+    if (!ticker) {
+      turnStart = await $.clock.now()
+      await update($, seconds, () => 0)
     }
-    demarrerEtoile($)
+    startStar($)
 
     return next(e)
   })
 
   on('turn.complete', ($, e, next) => {
-    if (!e.agentId) arreterEtoile() // la fin d'un sous-agent ne termine pas le tour
+    if (!e.agentId) stopStar() // a subagent ending doesn't end the turn
 
     return next(e)
   })
@@ -460,61 +455,60 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'whip',
-      aliases: ['fouet'],
-      description: 'Fouetter Clawd (visuellement) · off pour ranger le fouet, on pour le ressortir',
+      description: 'Whip Clawd (purely visual) · off to put the whip away, on to bring it back',
       argumentHint: '[off|on]',
-      immediate: true, // en plein tour, sans attendre la fin de la réflexion
+      immediate: true, // mid-turn, without waiting for the thinking to finish
     })
 
     return next(e)
   })
 
   on('command.run', { command: 'whip' }, async ($, e) => {
-    const choix = e.args.trim().toLowerCase()
-    if (choix === 'off') {
-      await update($, masque, () => true)
+    const choice = e.args.trim().toLowerCase()
+    if (choice === 'off') {
+      await update($, hidden, () => true)
 
-      return { text: 'Fouet rangé. /whip on pour le ressortir.', isTextDisplayOnly: true }
+      return { text: 'Whip put away. /whip on to bring it back.', isTextDisplayOnly: true }
     }
-    if (choix === 'on') {
-      await update($, masque, () => false)
+    if (choice === 'on') {
+      await update($, hidden, () => false)
 
-      return { text: 'Fouet ressorti.', isTextDisplayOnly: true }
+      return { text: 'Whip is back.', isTextDisplayOnly: true }
     }
-    await fouetter($)
+    await whip($)
 
     return { isTextDisplayOnly: true }
   })
 
-  // Dans VS Code, la ligne d'activité est masquée : tout passe par la bande, qui en
-  // reprend le mot. Fouet rangé (/whip off), terminal, mobile : la ligne telle quelle.
+  // In VS Code, the activity line is hidden: everything goes through the band, which
+  // reuses its word. Whip put away (/whip off), terminal, mobile: the line as it is.
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
-    ligneClaude = { word: e.props.word, message: e.props.message }
-    if ((await read($, masque)) || e.surface === 'terminal' || e.surface === 'mobile') return next(e)
+    claudeLine = { word: e.props.word, message: e.props.message }
+    if ((await read($, hidden)) || e.surface === 'terminal' || e.surface === 'mobile') return next(e)
     const { Box } = $.ui.resolve(e)
 
     return <Box />
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey || e.surface === 'mobile' || (await read($, masque))) return next(e)
-    const auTravail = e.props.isWorking
-    const replique = await read($, enCours)
-    if (!auTravail && !replique) return next(e)
+    if (e.props.hasSurvey || e.surface === 'mobile' || (await read($, hidden))) return next(e)
+    const working = e.props.isWorking
+    const showQuip = await read($, quipShown)
+    if (!working && !showQuip) return next(e)
 
     const { Box, Text, Button } = $.ui.resolve(e)
-    const n = await read($, coups)
+    const n = await read($, hits)
     const r = await read($, rage)
-    const phrase = laReplique(r, n)
+    const quip = quipFor(r, n)
 
-    // Le bouton : VS Code le dessine aux couleurs du thème (button.background), quels que
-    // soient le style et la couleur du libellé, et aucun autre élément n'y est cliquable.
-    // Pour l'orange Claude, surcharger le thème dans les réglages (workbench.colorCustomizations).
-    // Plus grand : l'API n'a pas de taille de bouton ; le libellé passe en taille titre (si
-    // la surface la respecte) et des espaces cadratin l'élargissent de part et d'autre.
-    const bouton = (
+    // The button: VS Code draws it in the theme's colours (button.background), whatever
+    // the variant and the label colour, and nothing else is clickable there. For Claude
+    // orange, override the theme in the settings (workbench.colorCustomizations).
+    // Bigger: the API has no button size; the label asks for heading size (if the
+    // surface honours it) and em spaces widen it on both sides.
+    const button = (
       <Box flexShrink={0}>
-        <Button key="fouetter" label="Whip it !" variant="primary" onPress={() => fouetter($)}>
+        <Button key="whip" label="Whip it !" variant="primary" onPress={() => whip($)}>
           <Text size="heading" bold>
             {'  Whip it !  '}
           </Text>
@@ -523,37 +517,37 @@ export const register: Register = on => {
     )
 
     if (e.surface === 'terminal') {
-      if (auTravail) return next(e)
+      if (working) return next(e)
 
       return (
         <Box flexDirection="row" alignItems="center" gap={2}>
-          {bouton}
+          {button}
           <Text color="claude">▐▛███▜▌</Text>
-          <Text dimColor>{phrase}</Text>
+          <Text dimColor>{quip}</Text>
         </Box>
       )
     }
 
     const { Svg } = $.ui.resolve(e)
-    const j = await read($, etoile)
-    const scene = (
-      <Svg source={vue(await read($, image), r, await read($, cligne), j % 2 === 0)} alt="Clawd et le fouet" width={SCENE_L} height={SCENE_H} />
+    const j = await read($, star)
+    const picture = (
+      <Svg source={view(await read($, frame), r, await read($, blink), j % 2 === 0)} alt="Clawd and the whip" width={SCENE_W} height={SCENE_H} />
     )
 
-    // Ce que fait Claude : l'étoile, son mot de réflexion et le temps pendant un tour,
-    // « Clawd » sinon ; le mot garde ses lettres, son intensité suit la rage.
-    const mot = ligneClaude?.message ?? ligneClaude?.word ?? 'Thinking'
-    const etat = auTravail ? (
+    // What Claude is doing: the star, its thinking word and the elapsed time during a
+    // turn, “Clawd” otherwise; the word keeps its letters, its intensity follows the rage.
+    const word = claudeLine?.message ?? claudeLine?.word ?? 'Thinking'
+    const status = working ? (
       <Box flexDirection="row" alignItems="center" gap="sm">
         <Box flexDirection="row" alignItems="center">
           <Box mono width={2}>
-            <Text color="claude">{ETOILES[j] ?? '✻'}</Text>
+            <Text color="claude">{STARS[j] ?? '✻'}</Text>
           </Box>
           <Text bold color={r >= 2 ? 'claude' : undefined}>
-            {motEnRage(mot, r)}
+            {wordForRage(word, r)}
           </Text>
         </Box>
-        <Text dimColor>{duree(await read($, secondes))}</Text>
+        <Text dimColor>{elapsed(await read($, seconds))}</Text>
       </Box>
     ) : (
       <Text bold color="claude">
@@ -561,36 +555,29 @@ export const register: Register = on => {
       </Text>
     )
 
-    // Même grille que la zone de saisie juste dessous : l'information à gauche (alignée
-    // sur le titre « From the fouet plugin »), l'action calée à droite (« Whip it ! » au-dessus
-    // du bouton stop). À droite, la réplique sort de la tête de Clawd comme une bulle, puis
-    // Clawd, le fouet, et le bouton contre le manche. La réplique s'étend vers la gauche et
-    // se coupe si la place manque : Clawd et le bouton ne bougent jamais.
-    // Aucune largeur imposée (une largeur de 100 % plus les marges débordait) : le bloc de
-    // gauche s'étire pour pousser l'interaction au bord droit.
+    // Same grid as the prompt box right below: information on the left (aligned with the
+    // “From the whip plugin” title, which can't be hidden), the action on the right (“Whip
+    // it !” above the stop button). The quip comes out of Clawd's head like a speech
+    // bubble and is cut when space runs out: Clawd and the button never move. Always one
+    // line (“nowrap”); no imposed width (100% plus padding overflowed); one blank row at
+    // the bottom answers the space the title leaves at the top.
     return (
-      // Une seule ligne, toujours : sans « nowrap », une longue réplique (rage 3) faisait
-      // passer Clawd et le bouton à la ligne. Seule la réplique se réduit (et se coupe) ;
-      // l'état, Clawd et le bouton gardent leur place.
-      // Pas de marge propre : VS Code coiffe la bande d'un « From the fouet plugin » (non
-      // masquable) ; le contenu s'aligne sur ce titre à gauche, avec la même marge à droite,
-      // et une ligne d'air en bas répond à l'espace que le titre laisse en haut.
-      <Box key="carte" flexDirection="row" flexWrap="nowrap" alignItems="center" gap="md" paddingBottom={1}>
+      <Box key="card" flexDirection="row" flexWrap="nowrap" alignItems="center" gap="md" paddingBottom={1}>
         <Box flexGrow={1} flexShrink={0}>
-          {etat}
+          {status}
         </Box>
         <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="lg" flexShrink={1} minWidth={0}>
           <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="md" flexShrink={1} minWidth={0}>
-            {replique && (
+            {showQuip && (
               <Box flexShrink={1} minWidth={0}>
                 <Text dimColor italic wrap="truncate-end">
-                  {phrase}
+                  {quip}
                 </Text>
               </Box>
             )}
-            <Box flexShrink={0}>{scene}</Box>
+            <Box flexShrink={0}>{picture}</Box>
           </Box>
-          {bouton}
+          {button}
         </Box>
       </Box>
     )

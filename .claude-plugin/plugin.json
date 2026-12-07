@@ -1,1 +1,1 @@
-{ "name": "fouet", "version": "0.1.0", "description": "Fouette Claude (visuellement) dans son propre panneau", "types": "./types/index.d.ts" }
+{ "name": "whip", "version": "0.2.0", "description": "Whip Clawd, Claude Code's mascot, while Claude works (purely visual)", "types": "./types/index.d.ts" }
