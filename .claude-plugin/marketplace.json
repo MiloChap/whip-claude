@@ -1,0 +1,5 @@
+{
+  "name": "mods-perso",
+  "owner": { "name": "local" },
+  "plugins": [{ "name": "fouet", "source": "./" }]
+}

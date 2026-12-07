@@ -1,0 +1,1 @@
+{ "name": "fouet", "version": "0.1.0", "description": "Fouette Claude (visuellement) dans son propre panneau", "types": "./types/index.d.ts" }
