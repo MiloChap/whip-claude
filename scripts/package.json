@@ -1,0 +1,15 @@
+{
+  "name": "whip-media",
+  "private": true,
+  "description": "Draws the README's pictures from hooks/scene.ts",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "media": "node render-media.mjs",
+    "test": "node --test render-media.test.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "gifenc": "^1.0.3"
+  }
+}
